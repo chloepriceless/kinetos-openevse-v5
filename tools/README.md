@@ -25,3 +25,11 @@ pip install pymodbus
 python3 smart1_read.py WALLBOX      # Status-, Mess- und Steuerblöcke lesen
 python3 smart1_mbscan.py WALLBOX    # belegte Register finden
 ```
+
+## `kinetos_box.py` – Wallbox mit SSH-Schlüssel bedienen (ab Rev 26)
+
+```bash
+python3 kinetos_box.py WALLBOX copy-id      # eigenen öffentlichen Schlüssel eintragen, fragt nach dem Web-Passwort
+python3 kinetos_box.py WALLBOX status
+```
+Anleitung: [`docs/SSH-KEYS.md`](../docs/SSH-KEYS.md)

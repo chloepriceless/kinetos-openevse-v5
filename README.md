@@ -27,6 +27,8 @@ smart1®-Modbus-TCP, §14a EnWG, Load Sharing, Home Assistant, WLED und TeslaMat
 | [`dumper/`](dumper/) | OTA-Dumper: sichert den kompletten Flash über LAN und schaltet danach zurück |
 | [`tools/re/`](tools/re/) | Analyse-Werkzeuge (ESP-Image → ELF, Literal-Pool-Suche, Ghidra-Skripte) |
 | [`tools/modbus/`](tools/modbus/) | smart1-Modbus-TCP lesen/scannen |
+| [`tools/kinetos_box.py`](tools/kinetos_box.py) | Wallbox mit dem eigenen SSH-Schlüssel bedienen, ohne Passwort (ab Rev 26) |
+| [`docs/SSH-KEYS.md`](docs/SSH-KEYS.md) | Anleitung dazu, auch für KI-Assistenten (Englisch) |
 
 Die Original-Firmware von Kinetos ist **nicht** enthalten (proprietär). Mit dem Dumper sichert
 jeder sein eigenes Gerät.
@@ -59,6 +61,7 @@ jeder sein eigenes Gerät.
 - **Prometheus**-Metriken unter `/metrics`
 - **Updates direkt aus diesem Repo** (Settings → Firmware)
 - Einstellungen werden zusätzlich im Dateisystem gesichert und bei einem Ladefehler automatisch wiederhergestellt
+- **Anmeldung mit SSH-Schlüssel** statt Passwort für Skripte und KI-Assistenten (ab Rev 26)
 - Migration von Einstellungen der Original-Kinetos-Firmware und älterer Revisionen
 
 ## Zählervarianten (ab Rev 20)
@@ -129,6 +132,38 @@ letzten Zustand stehen, z. B. „lädt, Auto steckt“, obwohl das Auto längst 
   überlässt das Display dem Regler (`$F0 1`). Er wirkt erst nach einem Neustart.
   Einschalten: `curl -X POST -H 'Content-Type: application/json' -d '{"lcd_controller":true}' http://<box>/config`,
   dann die Box neu starten. Ausschalten mit `false`.
+
+### Display-Pflege (ab Rev 25)
+
+Startet nur der Regler neu, schrieben Regler und ESP danach beide auf das Display, das ergab Zeichenmüll. Jetzt
+übernimmt der ESP das Display jede Minute und nach jedem Neustart des Reglers wieder und schreibt beide Zeilen neu.
+Die Option `lcd_daily_reset` (Standard: aus) startet zusätzlich den Regler nachts zwischen 3 und 4 Uhr neu, wenn kein
+Auto steckt und kein Fehler anliegt. Nur dabei richtet der Regler das Display komplett neu ein.
+Einschalten: `{"lcd_daily_reset":true}` per POST an `/config`.
+
+### SSH-Schlüssel statt Passwort (ab Rev 26)
+
+Skripte und KI-Assistenten melden sich mit einem normalen SSH-Schlüssel an, wie auf einem Server. Die Wallbox speichert
+nur den öffentlichen Teil, niemand muss das Web-Passwort weitergeben. Im Image steckt **kein** Schlüssel, ohne
+eingetragenen Schlüssel ist die Funktion aus.
+
+1. Öffentlichen Schlüssel anzeigen: `cat ~/.ssh/id_ed25519.pub` (noch keiner da? `ssh-keygen -t ed25519`)
+2. In der Oberfläche unter **Settings → Web server → SSH keys** einfügen, oder im Terminal
+   `python3 tools/kinetos_box.py <box> copy-id` (fragt einmal nach dem Web-Passwort)
+3. Benutzen:
+
+```bash
+python3 tools/kinetos_box.py <box> status
+python3 tools/kinetos_box.py <box> get /config
+python3 tools/kinetos_box.py <box> update kinetos-v5-<version>.bin
+python3 tools/kinetos_box.py <box> passwd        # neues Web-Passwort setzen, falls es vergessen wurde
+```
+
+**Ein Schlüssel hat dieselben Rechte wie das Passwort**, also nur Rechner und Programme eintragen, denen man vertraut.
+Bis zu acht Schlüssel (`ssh-ed25519`, `ecdsa-sha2-nistp256`), einzeln wieder löschbar; ein Zurücksetzen auf
+Werkseinstellungen löscht alle. Der Befehl `ssh` selbst geht nicht: Der Schlüssel unterschreibt die Web-Anfragen, mit
+einem Einmalwert gegen Wiederholung. Beim Update ist auch der Hash des Images unterschrieben.
+Format und Beispiel nur mit `curl` und `ssh-keygen`: [`docs/SSH-KEYS.md`](docs/SSH-KEYS.md).
 
 ## EEBUS-Image (ab Rev 19, noch nicht auf einer Box getestet)
 

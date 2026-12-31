@@ -13,7 +13,11 @@
 #     (patches-master/firmware-0006-rapi-watch.patch, rev 23)
 #   + RAPI trace saved to LittleFS when a silence begins (/kinetos/rapitrace) and test
 #     switch "lcd_controller": the ESP leaves the display to the controller
-#     (patches-master/firmware-0007-rapi-trace-lcd-switch.patch, rev 24).
+#     (patches-master/firmware-0007-rapi-trace-lcd-switch.patch, rev 24)
+#   + display care: claim and repaint the display every minute and after a controller restart,
+#     option "lcd_daily_reset" (patches-master/firmware-0008-lcd-care.patch, rev 25)
+#   + SSH keys: requests signed with an SSH key instead of the web password, for scripts and
+#     assistants (patches-master/firmware-0009-key-auth.patch, gui-0003-access-keys.patch, rev 26).
 #
 # Two images come out of the same sources, because OCPP and EEBUS do not both fit into
 # the 4 MB flash:
@@ -25,7 +29,10 @@
 # Needs git, node/npm, patch, python3 and PlatformIO (or uv, which fetches it).
 set -euo pipefail
 UPSTREAM="${UPSTREAM:-a3816295}"
-VERSION="${VERSION:-v5.2.0-dev-kinetos.24}"
+VERSION="${VERSION:-v5.2.0-dev-kinetos.26}"
+# __FILE__ must not carry the home directory of the builder into the image: same length, only x
+ANON="$(printf '%s' "$HOME" | sed 's#[^/]#x#g')"
+export PLATFORMIO_BUILD_FLAGS="${PLATFORMIO_BUILD_FLAGS:-} -fmacro-prefix-map=$HOME=$ANON -fmacro-prefix-map=/$HOME=/$ANON"
 ENVS="${ENVS:-kinetos-v5 kinetos-eebus-v5}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="${WORK:-$HERE/.work-master}"

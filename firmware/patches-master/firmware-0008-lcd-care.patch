@@ -1,0 +1,153 @@
+diff --git a/src/kinetos/kinetos_extras.cpp b/src/kinetos/kinetos_extras.cpp
+index e0cf4556..3eee8f95 100644
+--- a/src/kinetos/kinetos_extras.cpp
++++ b/src/kinetos/kinetos_extras.cpp
+@@ -27,6 +27,7 @@ uint8_t kinetos_led_fx_charge;
+ bool kinetos_ha_enabled;
+ String kinetos_lcd_splash;
+ bool kinetos_lcd_controller;   // test switch for issue #7: display left to the controller
++bool kinetos_lcd_daily_reset;  // restart the controller at night so that it initialises the display
+ bool kinetos_lightshow_enabled;
+ uint8_t kinetos_config_ver;
+ uint8_t kinetos_legacy_p14a_pin;
+diff --git a/src/kinetos/kinetos_extras.h b/src/kinetos/kinetos_extras.h
+index 83e35c49..cd0b7276 100644
+--- a/src/kinetos/kinetos_extras.h
++++ b/src/kinetos/kinetos_extras.h
+@@ -14,6 +14,7 @@ extern uint8_t kinetos_led_fx_charge;
+ extern bool kinetos_ha_enabled;
+ extern String kinetos_lcd_splash;
+ extern bool kinetos_lcd_controller;
++extern bool kinetos_lcd_daily_reset;
+ extern bool kinetos_lightshow_enabled;
+ extern String kinetos_mqtt_ls_budget;
+ extern uint8_t kinetos_max_current_1p;
+@@ -33,6 +34,7 @@ extern String kinetos_legacy_evse_id;
+   new ConfigOptDefinition<bool>(kinetos_ha_enabled, true, "ha_discovery_enabled", "had"), \
+   new ConfigOptDefinition<String>(kinetos_lcd_splash, "Kinetos ETH/WiFi", "lcd_splash", "lsp"), \
+   new ConfigOptDefinition<bool>(kinetos_lcd_controller, false, "lcd_controller", "lcc"), \
++  new ConfigOptDefinition<bool>(kinetos_lcd_daily_reset, false, "lcd_daily_reset", "ldr"), \
+   new ConfigOptDefinition<bool>(kinetos_lightshow_enabled, false, "lightshow_enabled", "lsh"), \
+   new ConfigOptDefinition<String>(kinetos_mqtt_ls_budget, "", "mqtt_ls_budget", "mlb"), \
+   new ConfigOptDefinition<uint8_t>(kinetos_max_current_1p, 0, "max_current_1p", "m1p"), \
+diff --git a/src/lcd.cpp b/src/lcd.cpp
+index 63723076..1e3cf3ea 100644
+--- a/src/lcd.cpp
++++ b/src/lcd.cpp
+@@ -17,6 +17,7 @@
+ #include "sdm_meter.h"
+ #include "rfid.h"
+ #include "kinetos/kinetos_extras.h"
++#define KINETOS_LCD_CARE_TIME (60UL * 1000UL)
+ #endif
+ 
+ static void IGNORE(int ret) {
+@@ -63,6 +64,11 @@ LcdTask::LcdTask() :
+   _nextMessageTime(0),
+   _evseStateEvent(this),
+   _evseSettingsEvent(this)
++#ifdef KINETOS_EXTRAS
++  , _evseBootEvent(this),
++  _careTime(0),
++  _dailyResetTime(0)
++#endif
+ {
+ }
+ 
+@@ -142,6 +148,9 @@ void LcdTask::setup()
+ {
+   _evse->onStateChange(&_evseStateEvent);
+   _evse->onSettingsChanged(&_evseSettingsEvent);
++#ifdef KINETOS_EXTRAS
++  _evse->onBootReady(&_evseBootEvent);
++#endif
+ }
+ 
+ unsigned long LcdTask::loop(MicroTasks::WakeReason reason)
+@@ -249,6 +258,19 @@ unsigned long LcdTask::loop(MicroTasks::WakeReason reason)
+     return MicroTask.Infinate;
+   }
+ 
++#ifdef KINETOS_EXTRAS
++  // A controller that restarted on its own draws its display again, on top of our text: the
++  // state never goes back to STARTING, so "$F0 0" would not be sent a second time. Claim the
++  // display after every controller boot and once a minute, and repaint both lines, so that
++  // stray characters do not stay until the next state change.
++  if(!kinetos_lcd_controller) {
++    if(_evseBootEvent.IsTriggered() || millis() - _careTime >= KINETOS_LCD_CARE_TIME) {
++      claimDisplay();
++    }
++    dailyReset();
++  }
++#endif
++
+   // Repaint if the client controlling the EVSE state has changed, the cause
+   // shown while sleeping (divert/timer/manual/...) can change without a
+   // hardware state change, e.g. manual override released while a timer still
+@@ -305,10 +327,48 @@ unsigned long LcdTask::loop(MicroTasks::WakeReason reason)
+     nextUpdate = nextInfoDelay;
+   }
+ 
++#ifdef KINETOS_EXTRAS
++  if(!kinetos_lcd_controller && nextUpdate > KINETOS_LCD_CARE_TIME) {
++    nextUpdate = KINETOS_LCD_CARE_TIME;
++  }
++#endif
++
+   DBUGVAR(nextUpdate);
+   return nextUpdate;
+ }
+ 
++#ifdef KINETOS_EXTRAS
++void LcdTask::claimDisplay()
++{
++  _careTime = millis();
++  _evse->getOpenEVSE().lcdEnable(false, IGNORE);
++  _evse->getOpenEVSE().lcdSetColour(_evse->getStateColour(), IGNORE);
++  _updateStateDisplay = true;
++  _updateInfoLine = true;
++}
++
++// The controller initialises the display only when it boots. If the display itself lost sync
++// (interference), new text does not help. Option "lcd_daily_reset": restart the controller
++// once a night between 3 and 4, only with no vehicle connected and no fault present.
++void LcdTask::dailyReset()
++{
++  if(!kinetos_lcd_daily_reset || millis() < 60UL * 60UL * 1000UL ||
++     (0 != _dailyResetTime && millis() - _dailyResetTime < 12UL * 60UL * 60UL * 1000UL) ||
++     _evse->isVehicleConnected() || _evse->isCharging() || _evse->isError()) {
++    return;
++  }
++  time_t now = time(NULL);
++  struct tm local;
++  localtime_r(&now, &local);
++  if(local.tm_year < 120 || 3 != local.tm_hour) { // clock not set, or not the time
++    return;
++  }
++  _dailyResetTime = millis();
++  DBUGLN("LCD: nightly controller restart");
++  _evse->restartEvse();
++}
++#endif
++
+ unsigned long LcdTask::displayNextMessage()
+ {
+   while(_head && millis() >= _nextMessageTime)
+diff --git a/src/lcd.h b/src/lcd.h
+index 7e73503a..23d8d9e6 100644
+--- a/src/lcd.h
++++ b/src/lcd.h
+@@ -124,6 +124,13 @@ class LcdTask : public MicroTasks::Task
+ 
+     MicroTasks::EventListener _evseStateEvent;
+     MicroTasks::EventListener _evseSettingsEvent;
++#ifdef KINETOS_EXTRAS
++    MicroTasks::EventListener _evseBootEvent;
++    uint32_t _careTime;       // last time the display was claimed and repainted
++    uint32_t _dailyResetTime; // last controller restart for the display, 0 = none yet
++    void claimDisplay();
++    void dailyReset();
++#endif
+ 
+     LcdInfoLine ledStateFromEvseState(uint8_t);
+     void setNewState(bool wake = true);

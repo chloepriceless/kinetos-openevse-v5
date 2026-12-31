@@ -1,0 +1,206 @@
+diff --git a/src/lib/components/config/AccessKeys.svelte b/src/lib/components/config/AccessKeys.svelte
+new file mode 100644
+index 0000000..bdbbe1c
+--- /dev/null
++++ b/src/lib/components/config/AccessKeys.svelte
+@@ -0,0 +1,76 @@
++<!-- src/lib/components/config/AccessKeys.svelte -->
++<!-- SSH keys (Kinetos firmware): scripts and assistants sign their requests with an SSH key
++     instead of using the web password. GET/POST/DELETE /kinetos/keys. -->
++<script>
++  import { _ } from 'svelte-i18n'
++  import { httpAPI } from '../../api/httpAPI.js'
++  import { serialQueue } from '../../queue.js'
++  import ConfigSection from './ConfigSection.svelte'
++  import FormField from './FormField.svelte'
++  import Button from '../ui/Button.svelte'
++
++  let data = $state(null)
++  let key = $state('')
++  let busy = $state(false)
++  let error = $state(null)
++
++  // A private key must not leave the browser
++  let isPrivate = $derived(key.includes('PRIVATE KEY'))
++  let valid = $derived(!isPrivate && /^\s*(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+( .*)?\s*$/.test(key))
++  let hint = $derived(isPrivate ? $_('kinetos.keys.private') : key.trim() && !valid ? $_('kinetos.keys.type') : null)
++
++  async function refresh() {
++    const res = await serialQueue.add(() => httpAPI('GET', '/kinetos/keys'))
++    if (res && Array.isArray(res.keys)) data = res
++  }
++  $effect(() => {
++    refresh()
++  })
++
++  async function send(method, body) {
++    if (busy) return false
++    busy = true
++    error = null
++    try {
++      const res = await serialQueue.add(() => httpAPI(method, '/kinetos/keys', JSON.stringify(body)))
++      const ok = res?.msg === 'done'
++      if (!ok) error = res?.msg || $_('kinetos.keys.failed')
++      await refresh()
++      return ok
++    } finally {
++      busy = false
++    }
++  }
++
++  async function add() {
++    if (valid && (await send('POST', { key: key.trim() }))) key = ''
++  }
++</script>
++
++{#if data}
++  <ConfigSection title={$_('kinetos.keys.title')}>
++    <p class="py-1 text-xs text-text-dim">{$_('kinetos.keys.desc')}</p>
++    {#each data.keys as k (k.fingerprint)}
++      <div class="flex items-center justify-between gap-3 py-2">
++        <div class="min-w-0">
++          <div class="break-all text-sm text-text">{k.comment || k.type}</div>
++          <div class="break-all font-mono text-xs text-text-dim">{k.type} {k.fingerprint}</div>
++        </div>
++        <div class="w-28 shrink-0">
++          <Button label={$_('kinetos.keys.remove')} variant="ghost" disabled={busy} onclick={() => send('DELETE', { fingerprint: k.fingerprint })} />
++        </div>
++      </div>
++    {/each}
++    {#if data.keys.length < (data.max ?? 8)}
++      <FormField label={$_('kinetos.keys.key')} description={$_('kinetos.keys.key_desc')}>
++        <textarea rows="4" spellcheck="false" autocapitalize="none" autocomplete="off"
++          class="w-full rounded-xl border border-border bg-surface-2 px-3 py-2 font-mono text-sm text-text placeholder:text-text-dim focus:border-accent focus:outline-none"
++          placeholder="ssh-ed25519 AAAA... me@laptop" aria-label={$_('kinetos.keys.key')} bind:value={key}></textarea>
++      </FormField>
++      <Button label={$_('kinetos.keys.add')} disabled={!valid || busy} onclick={add} />
++    {/if}
++    {#if hint || error}
++      <p role="alert" class="py-1 text-sm text-danger">{hint || error}</p>
++    {/if}
++  </ConfigSection>
++{/if}
+diff --git a/src/lib/components/config/__tests__/AccessKeys.test.js b/src/lib/components/config/__tests__/AccessKeys.test.js
+new file mode 100644
+index 0000000..c7bd3bc
+--- /dev/null
++++ b/src/lib/components/config/__tests__/AccessKeys.test.js
+@@ -0,0 +1,73 @@
++// src/lib/components/config/__tests__/AccessKeys.test.js
++import { describe, it, expect, vi, beforeEach } from 'vitest'
++import { render, fireEvent } from '@testing-library/svelte'
++
++vi.mock('svelte-i18n', () => {
++  const t = (k) => k
++  t.subscribe = (fn) => { fn(t); return () => {} }
++  return { _: t }
++})
++vi.mock('../../../api/httpAPI.js', () => ({ httpAPI: vi.fn() }))
++
++import { httpAPI } from '../../../api/httpAPI.js'
++import AccessKeys from '../AccessKeys.svelte'
++
++const PUB = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMfwboL1QYtJXtnEAj0v6sEt8KKDfBDy3AWADOMRWiy4 me@laptop'
++const calls = (method) => httpAPI.mock.calls.filter(([m]) => m === method).map(([, u, b]) => [u, JSON.parse(b)])
++let keys
++
++beforeEach(() => {
++  keys = [{ type: 'ssh-ed25519', comment: 'laptop', fingerprint: 'SHA256:abc' }]
++  httpAPI.mockReset()
++  httpAPI.mockImplementation((method) => Promise.resolve(method === 'GET' ? { max: 8, keys } : { msg: 'done' }))
++})
++
++describe('AccessKeys', () => {
++  it('lists the stored keys and removes one', async () => {
++    const { findByText, getByText } = render(AccessKeys)
++    expect(await findByText('laptop')).toBeInTheDocument()
++    expect(getByText('ssh-ed25519 SHA256:abc')).toBeInTheDocument()
++    await fireEvent.click(getByText('kinetos.keys.remove'))
++    await vi.waitFor(() => expect(calls('DELETE')).toEqual([['/kinetos/keys', { fingerprint: 'SHA256:abc' }]]))
++  })
++
++  it('adds the line of a .pub file', async () => {
++    const { findByLabelText, getByText } = render(AccessKeys)
++    const key = await findByLabelText('kinetos.keys.key')
++    expect(getByText('kinetos.keys.add')).toBeDisabled()
++    await fireEvent.input(key, { target: { value: PUB + '\n' } })
++    await fireEvent.click(getByText('kinetos.keys.add'))
++    await vi.waitFor(() => expect(calls('POST')).toEqual([['/kinetos/keys', { key: PUB }]]))
++    await vi.waitFor(() => expect(key.value).toBe(''))
++  })
++
++  it.each([
++    ['-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbg==\n-----END OPENSSH PRIVATE KEY-----', 'kinetos.keys.private'],
++    ['ssh-rsa AAAAB3Nz me@laptop', 'kinetos.keys.type'],
++    [PUB + '\n' + PUB, 'kinetos.keys.type'],
++  ])('does not send %s', async (value, text) => {
++    const { findByLabelText, getByText, findByRole } = render(AccessKeys)
++    await fireEvent.input(await findByLabelText('kinetos.keys.key'), { target: { value } })
++    expect(await findByRole('alert')).toHaveTextContent(text)
++    expect(getByText('kinetos.keys.add')).toBeDisabled()
++    await fireEvent.click(getByText('kinetos.keys.add'))
++    expect(calls('POST')).toEqual([])
++  })
++
++  it('shows what the charger answers and keeps the input', async () => {
++    httpAPI.mockImplementation((method) => Promise.resolve(method === 'GET' ? { max: 8, keys } : { msg: 'too many keys' }))
++    const { findByLabelText, getByText, findByRole } = render(AccessKeys)
++    const key = await findByLabelText('kinetos.keys.key')
++    await fireEvent.input(key, { target: { value: PUB } })
++    await fireEvent.click(getByText('kinetos.keys.add'))
++    expect(await findByRole('alert')).toHaveTextContent('too many keys')
++    expect(key.value).toBe(PUB)
++  })
++
++  it('stays hidden on a firmware without access keys', async () => {
++    httpAPI.mockResolvedValue('error')
++    const { queryByText } = render(AccessKeys)
++    await vi.waitFor(() => expect(httpAPI).toHaveBeenCalled())
++    expect(queryByText('kinetos.keys.title')).not.toBeInTheDocument()
++  })
++})
+diff --git a/src/lib/i18n/en.json b/src/lib/i18n/en.json
+index b2669af..c2d27d3 100644
+--- a/src/lib/i18n/en.json
++++ b/src/lib/i18n/en.json
+@@ -1531,6 +1531,17 @@
+     "metrics": {
+       "title": "Prometheus metrics",
+       "desc": "Metrics for Prometheus in text format at this URL, with the same login as this web UI."
++    },
++    "keys": {
++      "title": "SSH keys",
++      "desc": "Lets a computer, a script or an AI assistant sign in with its SSH key instead of the password. A key has the same rights as the password.",
++      "key": "Public key",
++      "key_desc": "The line from ~/.ssh/id_ed25519.pub",
++      "private": "This is your private key. Never share it, paste the .pub file.",
++      "type": "Paste one line that starts with ssh-ed25519 or ecdsa-sha2-nistp256.",
++      "add": "Add key",
++      "remove": "Remove",
++      "failed": "The charger did not accept the change."
+     }
+   }
+ }
+diff --git a/src/routes/settings/Http.svelte b/src/routes/settings/Http.svelte
+index 3e29a73..009c57f 100644
+--- a/src/routes/settings/Http.svelte
++++ b/src/routes/settings/Http.svelte
+@@ -10,6 +10,7 @@
+   import ConfigSection from '../../lib/components/config/ConfigSection.svelte'
+   import FormField from '../../lib/components/config/FormField.svelte'
+   import CredentialFields from '../../lib/components/config/CredentialFields.svelte'
++  import AccessKeys from '../../lib/components/config/AccessKeys.svelte'
+   import NumberInput from '../../lib/components/ui/NumberInput.svelte'
+   import Select from '../../lib/components/ui/Select.svelte'
+   import SegmentedControl from '../../lib/components/ui/SegmentedControl.svelte'
+@@ -121,6 +122,10 @@
+     {/if}
+   </ConfigSection>
+ 
++  {#if authOn && $config_store?.button_action !== undefined}
++    <AccessKeys />
++  {/if}
++
+   <ConfigSection title={$_('config.http.server')}>
+     <FormField
+       label={$_('config.http.https_enabled')}

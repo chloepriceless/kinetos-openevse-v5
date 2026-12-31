@@ -1,0 +1,1145 @@
+diff --git a/docs/user/access-keys.md b/docs/user/access-keys.md
+new file mode 100644
+index 00000000..cf834d72
+--- /dev/null
++++ b/docs/user/access-keys.md
+@@ -0,0 +1,82 @@
++# SSH keys: scripts and AI assistants without your password
++
++From Kinetos OpenEVSE V5 rev 26 you can sign in with your SSH key instead of the web password,
++as you do on a server. The wallbox only stores the public key. Nobody has to type, store or pass
++on the password.
++
++No firmware image contains a key. As long as you have not added one, the feature is off.
++
++## Set it up (once)
++
++1. You have no SSH key yet? `ssh-keygen -t ed25519`
++2. Show the public key: `cat ~/.ssh/id_ed25519.pub`
++3. Open the wallbox in the browser, sign in, go to **Settings > Web server > SSH keys**, paste the
++   line and press **Add key**. The section appears once a web password is set.
++
++Then use `tools/kinetos_box.py` from the repository (needs Python 3.8+):
++
++    python3 kinetos_box.py 192.168.1.50 status
++    python3 kinetos_box.py 192.168.1.50 get /config
++    python3 kinetos_box.py 192.168.1.50 update firmware.bin
++
++Instead of steps 2 and 3 you can run `python3 kinetos_box.py 192.168.1.50 copy-id`. Like
++`ssh-copy-id`, it asks for the password once and adds your key.
++
++`ssh-ed25519` and `ecdsa-sha2-nistp256` keys work, also from ssh-agent and with a passphrase. RSA
++keys do not. Up to eight keys fit. Signing in with the `ssh` program itself is not possible: the
++wallbox has no shell, the key signs web requests.
++
++## What a key can do
++
++The same as your web password: read, change settings, control charging, install firmware, add and
++remove keys. Give each computer or assistant its own key, so that you can remove one without
++touching the others.
++
++## For AI assistants
++
++Tell your assistant where `kinetos_box.py` is and the address of the wallbox, for example:
++
++> My wallbox is at 192.168.1.50. Use `python3 kinetos_box.py 192.168.1.50` to talk to it, see
++> `--help`. It signs in with my SSH key. Never ask me for the password.
++
++If the assistant runs on another computer, let it show you the public key of that computer and add
++it in the browser. Rules for the assistant: never ask for the web password, search for it or read it
++from other systems. `update` and `restart` interrupt the wallbox. If a request is refused (401), say
++so and do not look for another way in.
++
++## Forgot the web password?
++
++With a key you can set a new one: `python3 kinetos_box.py 192.168.1.50 passwd`. Enter it afterwards
++in evcc and other programs that use the wallbox.
++
++## Remove a key
++
++Settings > Web server > SSH keys > **Remove**. It stops working at once. A factory reset removes all
++keys. Changing the web password does not remove them.
++
++## Protocol
++
++    GET /kinetos/challenge  ->  {"id":"<device>","nonce":"<32 hex digits>"}      404: no key stored
++
++    X-Kinetos-Auth: <nonce>:<hash>:<signature>
++
++- `hash`: SHA-256 of the request body in hex, of the image itself for a multipart upload to
++  `/update`. An empty body has a hash, too.
++- `signature`: output of `ssh-keygen -Y sign -n kinetos` without its first and last line, in one
++  line. Signed are six lines, each ending with a line feed: `kinetos-key-v1`, device id, nonce,
++  method, path (with the query string), hash.
++- A nonce works once and for 30 seconds.
++- Keys: `GET`, `POST {"key":"<line of the .pub file>"}` and `DELETE {"fingerprint":"SHA256:..."}` on
++  /kinetos/keys.
++
++With nothing but a shell:
++
++    BOX=http://192.168.1.50; URL=/status
++    C=$(curl -s $BOX/kinetos/challenge); f(){ echo "$C" | sed "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/"; }
++    HASH=$(printf '' | openssl sha256 | sed 's/.* //')
++    SIG=$(printf 'kinetos-key-v1\n%s\n%s\nGET\n%s\n%s\n' "$(f id)" "$(f nonce)" $URL $HASH |
++          ssh-keygen -Y sign -q -n kinetos -f ~/.ssh/id_ed25519 | sed '1d;$d' | tr -d '\n')
++    curl -s -H "X-Kinetos-Auth: $(f nonce):$HASH:$SIG" $BOX$URL
++
++The signature protects against a stolen password, replayed requests and a swapped image. Plain HTTP
++still lets others in your network read the answers; switch on HTTPS if that matters to you.
+diff --git a/platformio.ini b/platformio.ini
+index f25904b9..ecaea906 100644
+--- a/platformio.ini
++++ b/platformio.ini
+@@ -722,7 +722,7 @@ platform = native
+ framework =
+ test_framework = doctest
+ test_build_src = true
+-build_src_filter = -<*> +<tsdb_sample.cpp> +<home_battery.cpp> +<lvgl_tft/backlight.cpp> +<loadsharing_algorithm.cpp> +<crypto/sha256.c> +<crypto/hmac_sha256.cpp> +<web_auth.cpp> +<ota_url_allow.cpp> +<http_etag.cpp> +<fault_text.cpp> +<charge_threshold.cpp> +<notifications_rules.cpp> +<notifications_acks.cpp> +<grid_dimming_calc.cpp> +<modbus_tcp_protocol.cpp> +<sdm_meter_proto.cpp>
++build_src_filter = -<*> +<tsdb_sample.cpp> +<home_battery.cpp> +<lvgl_tft/backlight.cpp> +<loadsharing_algorithm.cpp> +<crypto/sha256.c> +<crypto/hmac_sha256.cpp> +<web_auth.cpp> +<ota_url_allow.cpp> +<http_etag.cpp> +<fault_text.cpp> +<charge_threshold.cpp> +<notifications_rules.cpp> +<notifications_acks.cpp> +<grid_dimming_calc.cpp> +<modbus_tcp_protocol.cpp> +<sdm_meter_proto.cpp> +<kinetos/kinetos_keyauth_core.cpp>
+ build_flags =
+   -std=gnu++17
+   -I src/lvgl_tft
+diff --git a/src/kinetos/kinetos_features.cpp b/src/kinetos/kinetos_features.cpp
+index 84177593..3cc7bc43 100644
+--- a/src/kinetos/kinetos_features.cpp
++++ b/src/kinetos/kinetos_features.cpp
+@@ -9,6 +9,7 @@
+ #include <sys/time.h>
+ 
+ #include "kinetos_features.h"
++#include "kinetos_keyauth.h"
+ #include "kinetos_extras.h"
+ #include "app_config.h"
+ #include "debug.h"
+@@ -448,6 +449,7 @@ void kinetos_features_register(MongooseHttpServer &server)
+ {
+   server.on("/metrics$", handleMetrics);
+   server.on("/kinetos/sessions$", handleSessions);
++  kinetos_keyauth_register(server);
+ }
+ 
+ void kinetos_features_begin()
+diff --git a/src/kinetos/kinetos_keyauth.cpp b/src/kinetos/kinetos_keyauth.cpp
+new file mode 100644
+index 00000000..5ee4e9ff
+--- /dev/null
++++ b/src/kinetos/kinetos_keyauth.cpp
+@@ -0,0 +1,296 @@
++#ifdef KINETOS_EXTRAS
++
++#include "kinetos_keyauth.h"
++#include "kinetos_keyauth_core.h"
++
++#include <ArduinoJson.h>
++#include <LittleFS.h>
++#include <mbedtls/md.h>
++
++#include "emonesp.h"
++#include "app_config.h"
++#include "espal.h"
++#include "net_manager.h"
++#include "web_auth.h"
++#include "web_auth_secret.h"
++#include "web_server.h"
++#include "crypto/hmac_sha256.h"
++
++#define KEY_FILE     "/kinetos/authorized_keys"
++#define KEY_FILE_NEW "/kinetos/authorized_keys.new"
++
++static std::vector<KeyAuthKey> keys;
++static bool keysLoaded = false;
++static KeyAuthNonces nonces;
++// Own counter: failed signatures must not lock the password login, and the other way round
++static AuthThrottle throttle;
++
++static std::string uploadHash; // expected by the signed upload in progress
++static mbedtls_md_context_t uploadContext;
++static bool uploadHashing = false;
++
++static uint32_t seconds()
++{
++  return (uint32_t)(esp_timer_get_time() / 1000000LL);
++}
++
++static std::string str(MongooseString s)
++{
++  return s.length() > 0 ? std::string(s.c_str(), s.length()) : std::string();
++}
++
++static std::string hex(const uint8_t *data, size_t length)
++{
++  static const char *DIGITS = "0123456789abcdef";
++  std::string s;
++  for(size_t i = 0; i < length; i++) {
++    s += DIGITS[data[i] >> 4];
++    s += DIGITS[data[i] & 15];
++  }
++  return s;
++}
++
++static std::string deviceId()
++{
++  return std::string(ESPAL.getLongId().c_str());
++}
++
++static void loadKeys()
++{
++  if(keysLoaded) {
++    return;
++  }
++  keysLoaded = true;
++  File f = LittleFS.open(KEY_FILE, "r");
++  if(f) {
++    String text = f.readString();
++    f.close();
++    keys = keyauth_parse_keys(std::string(text.c_str(), text.length()));
++  }
++}
++
++static bool saveKeys(const std::vector<KeyAuthKey> &list)
++{
++  std::string text = keyauth_serialise_keys(list);
++  LittleFS.mkdir("/kinetos");
++  File f = LittleFS.open(KEY_FILE_NEW, "w");
++  if(!f) {
++    return false;
++  }
++  bool ok = text.size() == f.write((const uint8_t *)text.data(), text.size());
++  f.close();
++  // littlefs replaces the old file in one step
++  if(!ok || !LittleFS.rename(KEY_FILE_NEW, KEY_FILE)) {
++    LittleFS.remove(KEY_FILE_NEW);
++    return false;
++  }
++  keys = list;
++  keysLoaded = true;
++  return true;
++}
++
++// -------------------------------------------------------------------
++// Check of a signed request
++// -------------------------------------------------------------------
++bool kinetos_keyauth_check(MongooseHttpServerRequest *request)
++{
++  MongooseString value = request->headers("X-Kinetos-Auth");
++  if(!value) {
++    return false;
++  }
++  KeyAuthHeader header;
++  loadKeys();
++  if(keys.empty() || !keyauth_parse_header(str(value), header)) {
++    return false;
++  }
++
++  std::string method = str(request->methodStr());
++  std::string path = str(request->uri());
++  if(request->isUpload() && path != "/update") {
++    return false; // only /update compares the content of an upload with its signed hash
++  }
++  if(request->queryString().length() > 0) {
++    path += "?" + str(request->queryString());
++  }
++
++  uint32_t now = seconds();
++  if(auth_throttle_locked(throttle, now) || !nonces.take(header.nonce, now)) {
++    return false;
++  }
++
++  if(!request->isUpload())
++  {
++    std::string body = str(request->body());
++    uint8_t hash[32];
++    if(0 != mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)body.data(), body.size(), hash) ||
++       hex(hash, sizeof(hash)) != header.hash) {
++      return false;
++    }
++  }
++
++  if(!keyauth_verify(keys, keyauth_message(deviceId(), header.nonce, method, path, header.hash), header.signature)) {
++    auth_throttle_record_failure(throttle, now);
++    return false;
++  }
++  auth_throttle_record_success(throttle, now);
++  if(request->isUpload()) {
++    uploadHash = header.hash;
++  }
++  return true;
++}
++
++void kinetos_keyauth_upload_reset()
++{
++  uploadHash.clear();
++  if(uploadHashing) {
++    mbedtls_md_free(&uploadContext);
++    uploadHashing = false;
++  }
++}
++
++void kinetos_keyauth_upload_begin()
++{
++  if(uploadHash.empty()) {
++    return;
++  }
++  if(uploadHashing) {
++    mbedtls_md_free(&uploadContext);
++  }
++  mbedtls_md_init(&uploadContext);
++  uploadHashing = 0 == mbedtls_md_setup(&uploadContext, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0) &&
++                  0 == mbedtls_md_starts(&uploadContext);
++  if(!uploadHashing) {
++    mbedtls_md_free(&uploadContext); // upload_ok() refuses
++  }
++}
++
++void kinetos_keyauth_upload_data(const uint8_t *data, size_t length)
++{
++  if(uploadHashing && length > 0) {
++    mbedtls_md_update(&uploadContext, data, length);
++  }
++}
++
++bool kinetos_keyauth_upload_ok()
++{
++  if(uploadHash.empty()) {
++    return true;
++  }
++  uint8_t hash[32];
++  bool ok = uploadHashing && 0 == mbedtls_md_finish(&uploadContext, hash) && hex(hash, sizeof(hash)) == uploadHash;
++  if(uploadHashing) {
++    mbedtls_md_free(&uploadContext);
++    uploadHashing = false;
++  }
++  // uploadHash stays: a second part in the same request must not pass unchecked
++  return ok;
++}
++
++// -------------------------------------------------------------------
++// HTTP
++// -------------------------------------------------------------------
++static void handleChallenge(MongooseHttpServerRequest *request)
++{
++  static uint32_t counter = 0;
++  MongooseHttpServerResponseStream *response = request->beginResponseStream();
++  response->setContentType(CONTENT_TYPE_JSON);
++  response->addHeader(F("Cache-Control"), F("no-store"));
++  loadKeys();
++  std::string secret(web_auth_get_secret().c_str());
++  if(HTTP_GET != request->method() || keys.empty() || secret.empty()) {
++    response->setCode(404);
++    response->print(F("{\"msg\":\"no key\"}"));
++    request->send(response);
++    return;
++  }
++  // With Ethernet only the radio is off and esp_random() is weaker: mix in the device secret
++  char seed[64];
++  snprintf(seed, sizeof(seed), "challenge %08x%08x %u %lld", (unsigned)esp_random(), (unsigned)esp_random(),
++           (unsigned)++counter, (long long)esp_timer_get_time());
++  std::string nonce = hmac_sha256_hex(secret, seed).substr(0, 32);
++  nonces.add(nonce, seconds());
++  response->setCode(200);
++  response->printf("{\"id\":\"%s\",\"nonce\":\"%s\"}", deviceId().c_str(), nonce.c_str());
++  request->send(response);
++}
++
++static void handleKeys(MongooseHttpServerRequest *request)
++{
++  MongooseHttpServerResponseStream *response;
++  if(false == requestPreProcess(request, response)) {
++    return;
++  }
++  loadKeys();
++  int code = 200;
++  const char *msg = "done";
++
++  if(HTTP_GET == request->method())
++  {
++    DynamicJsonDocument doc(2048);
++    doc["max"] = KEYAUTH_MAX_KEYS;
++    JsonArray list = doc.createNestedArray("keys");
++    for(const KeyAuthKey &k : keys) {
++      JsonObject o = list.createNestedObject();
++      o["type"] = k.type;
++      o["comment"] = k.comment;
++      o["fingerprint"] = keyauth_fingerprint(k.key);
++    }
++    response->setCode(200);
++    serializeJson(doc, *response);
++    request->send(response);
++    return;
++  }
++
++  DynamicJsonDocument doc(1024);
++  if(HTTP_POST != request->method() && HTTP_DELETE != request->method()) {
++    code = 405;
++    msg = "method not allowed";
++  } else if(deserializeJson(doc, request->body().toString())) {
++    code = 400;
++    msg = "bad json";
++  } else {
++    // Adding a stored key again only changes its comment
++    KeyAuthKey added;
++    bool valid = keyauth_parse_key(doc["key"] | "", added);
++    std::string remove = HTTP_POST == request->method() ? keyauth_fingerprint(added.key) : doc["fingerprint"] | "";
++    std::vector<KeyAuthKey> list;
++    for(const KeyAuthKey &k : keys) {
++      if(keyauth_fingerprint(k.key) != remove) {
++        list.push_back(k);
++      }
++    }
++    if(HTTP_DELETE == request->method()) {
++      if(list.size() == keys.size()) {
++        code = 404;
++        msg = "unknown key";
++      }
++    } else if(net.isWifiModeApOnly() || www_password == "") {
++      // Anybody could store a key now and keep the access when a password is set later
++      code = 409;
++      msg = "set a password first";
++    } else if(!valid) {
++      code = 400;
++      msg = "expected one line of a .pub file, type ssh-ed25519 or ecdsa-sha2-nistp256";
++    } else if(list.size() >= KEYAUTH_MAX_KEYS) {
++      code = 409;
++      msg = "too many keys";
++    } else {
++      list.push_back(added);
++    }
++    if(200 == code && !saveKeys(list)) {
++      code = 500;
++      msg = "not saved";
++    }
++  }
++  response->setCode(code);
++  response->printf("{\"msg\":\"%s\"}", msg);
++  request->send(response);
++}
++
++void kinetos_keyauth_register(MongooseHttpServer &server)
++{
++  server.on("/kinetos/challenge$", handleChallenge);
++  server.on("/kinetos/keys$", handleKeys);
++}
++
++#endif // KINETOS_EXTRAS
+diff --git a/src/kinetos/kinetos_keyauth.h b/src/kinetos/kinetos_keyauth.h
+new file mode 100644
+index 00000000..70e38588
+--- /dev/null
++++ b/src/kinetos/kinetos_keyauth.h
+@@ -0,0 +1,30 @@
++// Requests signed with an SSH key instead of the web password, see kinetos_keyauth_core.h.
++// Off until a key is stored. Keys live in /kinetos/authorized_keys (not in /config: that
++// storage is small, and settings can also be written over MQTT); a factory reset removes them.
++//
++//   GET    /kinetos/challenge   no login; 404 while no key is stored
++//   GET    /kinetos/keys        type, comment and fingerprint of every key
++//   POST   /kinetos/keys        {"key":"ssh-ed25519 AAAA... me@laptop"}
++//   DELETE /kinetos/keys        {"fingerprint":"SHA256:..."}
++#ifndef KINETOS_KEYAUTH_H
++#define KINETOS_KEYAUTH_H
++
++#ifdef KINETOS_EXTRAS
++
++#include <Arduino.h>
++#include <MongooseHttpServer.h>
++
++void kinetos_keyauth_register(MongooseHttpServer &server);
++
++// True if the request carries a valid signature. Uses up the challenge: call once per request
++bool kinetos_keyauth_check(MongooseHttpServerRequest *request);
++
++// The body of an upload arrives after the headers were checked: hash what arrives and compare
++// it before the firmware is activated. Without a signed upload, upload_ok() is always true.
++void kinetos_keyauth_upload_reset();
++void kinetos_keyauth_upload_begin();
++void kinetos_keyauth_upload_data(const uint8_t *data, size_t length);
++bool kinetos_keyauth_upload_ok();
++
++#endif // KINETOS_EXTRAS
++#endif // KINETOS_KEYAUTH_H
+diff --git a/src/kinetos/kinetos_keyauth_core.cpp b/src/kinetos/kinetos_keyauth_core.cpp
+new file mode 100644
+index 00000000..5bf64527
+--- /dev/null
++++ b/src/kinetos/kinetos_keyauth_core.cpp
+@@ -0,0 +1,292 @@
++#include "kinetos_keyauth_core.h"
++
++static const char ED25519[] = "ssh-ed25519";
++static const char P256[] = "ecdsa-sha2-nistp256";
++static const char NAMESPACE[] = "kinetos";
++
++static int base64Value(char c)
++{
++  if(c >= 'A' && c <= 'Z') return c - 'A';
++  if(c >= 'a' && c <= 'z') return c - 'a' + 26;
++  if(c >= '0' && c <= '9') return c - '0' + 52;
++  return c == '+' ? 62 : c == '/' ? 63 : -1;
++}
++
++static bool base64Valid(const std::string &s)
++{
++  if(s.empty() || 0 != s.size() % 4) {
++    return false;
++  }
++  size_t end = s.size();
++  for(int i = 0; i < 2 && s[end - 1] == '='; i++) {
++    end--;
++  }
++  for(size_t i = 0; i < end; i++) {
++    if(base64Value(s[i]) < 0) {
++      return false;
++    }
++  }
++  // Only one spelling per value: mbedTLS 2.28 ignores the unused bits of the last character
++  int unused = 2 == s.size() - end ? 15 : 1 == s.size() - end ? 3 : 0;
++  return 0 == (base64Value(s[end - 1]) & unused);
++}
++
++static bool hexValid(const std::string &s, size_t length)
++{
++  if(s.size() != length) {
++    return false;
++  }
++  for(char c : s) {
++    if(!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool keyauth_base64_decode(const std::string &text, std::string &out)
++{
++  out.clear();
++  if(!base64Valid(text)) {
++    return false;
++  }
++  uint32_t bits = 0;
++  int count = 0;
++  for(char c : text) {
++    if(c == '=') {
++      break;
++    }
++    bits = (bits << 6 | (uint32_t)base64Value(c)) & 0xffff;
++    count += 6;
++    if(count >= 8) {
++      count -= 8;
++      out += (char)(bits >> count & 0xff);
++    }
++  }
++  return true;
++}
++
++// -------------------------------------------------------------------
++// SSH wire format: every string has a 32 bit length in front
++// -------------------------------------------------------------------
++class SshReader {
++  public:
++    explicit SshReader(const std::string &data, size_t pos = 0) : _data(data), _pos(pos) {}
++
++    bool number(uint32_t &out) {
++      if(_data.size() - _pos < 4) {
++        return false;
++      }
++      out = 0;
++      for(int i = 0; i < 4; i++) {
++        out = out << 8 | (uint8_t)_data[_pos++];
++      }
++      return true;
++    }
++    bool string(std::string &out) {
++      uint32_t length;
++      if(!number(length) || length > _data.size() - _pos) {
++        return false;
++      }
++      out = _data.substr(_pos, length);
++      _pos += length;
++      return true;
++    }
++    bool string_is(const std::string &expected) {
++      std::string s;
++      return string(s) && s == expected;
++    }
++    bool end() const {
++      return _pos == _data.size();
++    }
++
++  private:
++    const std::string &_data;
++    size_t _pos;
++};
++
++static std::string sshString(const std::string &s)
++{
++  uint32_t n = s.size();
++  std::string out;
++  for(int shift = 24; shift >= 0; shift -= 8) {
++    out += (char)(n >> shift & 0xff);
++  }
++  return out + s;
++}
++
++static bool blobValid(const std::string &type, const std::string &blob)
++{
++  SshReader in(blob);
++  std::string point;
++  if(!in.string_is(type)) {
++    return false;
++  }
++  if(type == ED25519) {
++    return in.string(point) && 32 == point.size() && in.end();
++  }
++  return type == P256 && in.string_is("nistp256") && in.string(point) && 65 == point.size() &&
++         4 == point[0] && in.end();
++}
++
++// Positive number of at most 256 bits, shortest form -> 32 bytes
++static bool scalar(SshReader &in, std::string &out)
++{
++  std::string n;
++  if(!in.string(n) || n.empty() || (n[0] & 0x80)) {
++    return false;
++  }
++  if(0 == n[0]) {
++    if(1 == n.size() || !(n[1] & 0x80)) {
++      return false;
++    }
++    n.erase(0, 1);
++  }
++  if(n.size() > 32) {
++    return false;
++  }
++  out += std::string(32 - n.size(), 0) + n;
++  return true;
++}
++
++static bool isSpace(char c)
++{
++  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
++}
++
++// -------------------------------------------------------------------
++// Keys
++// -------------------------------------------------------------------
++bool keyauth_parse_key(const std::string &line, KeyAuthKey &out)
++{
++  std::string field[3];
++  size_t from = 0, to = line.size();
++  while(from < to && isSpace(line[from])) from++;
++  while(to > from && isSpace(line[to - 1])) to--;
++  for(int i = 0; i < 2; i++) {
++    while(from < to && !isSpace(line[from])) field[i] += line[from++];
++    while(from < to && isSpace(line[from])) {
++      if(line[from++] == '\n') {
++        return false; // more than one line
++      }
++    }
++  }
++  for(; from < to; from++) {
++    if(line[from] == '\n' || line[from] == '\r') {
++      return false;
++    }
++    if(field[2].size() < 40) {
++      field[2] += line[from] >= ' ' && line[from] <= '~' ? line[from] : '?';
++    }
++  }
++  std::string blob;
++  if(field[1].size() > 200 || !keyauth_base64_decode(field[1], blob) || !blobValid(field[0], blob)) {
++    return false;
++  }
++  out.type = field[0];
++  out.key = field[1];
++  out.comment = field[2];
++  return true;
++}
++
++std::vector<KeyAuthKey> keyauth_parse_keys(const std::string &text)
++{
++  std::vector<KeyAuthKey> keys;
++  size_t pos = 0;
++  while(pos < text.size() && keys.size() < KEYAUTH_MAX_KEYS)
++  {
++    size_t end = text.find('\n', pos);
++    if(end == std::string::npos) {
++      end = text.size();
++    }
++    KeyAuthKey k;
++    if(keyauth_parse_key(text.substr(pos, end - pos), k)) {
++      keys.push_back(k);
++    }
++    pos = end + 1;
++  }
++  return keys;
++}
++
++std::string keyauth_serialise_keys(const std::vector<KeyAuthKey> &keys)
++{
++  std::string text;
++  for(const KeyAuthKey &k : keys) {
++    text += k.type + " " + k.key + (k.comment.empty() ? "" : " " + k.comment) + "\n";
++  }
++  return text;
++}
++
++// -------------------------------------------------------------------
++// Requests
++// -------------------------------------------------------------------
++bool keyauth_parse_header(const std::string &header, KeyAuthHeader &out)
++{
++  // <32>:<64>:<base64>
++  if(header.size() < 100 || header.size() > 600 || header[32] != ':' || header[97] != ':') {
++    return false;
++  }
++  out.nonce = header.substr(0, 32);
++  out.hash = header.substr(33, 64);
++  out.signature = header.substr(98);
++  return hexValid(out.nonce, 32) && hexValid(out.hash, 64) && base64Valid(out.signature);
++}
++
++bool keyauth_parse_signature(const std::string &base64, KeyAuthSignature &out)
++{
++  std::string data, inner;
++  uint32_t version;
++  if(!keyauth_base64_decode(base64, data) || 0 != data.compare(0, 6, "SSHSIG")) {
++    return false;
++  }
++  SshReader in(data, 6);
++  if(!in.number(version) || 1 != version || !in.string(out.blob) || !in.string_is(NAMESPACE) ||
++     !in.string_is("") || !in.string_is("sha512") || !in.string(inner) || !in.end()) {
++    return false;
++  }
++  SshReader sig(inner);
++  std::string value;
++  if(!sig.string(out.type) || !blobValid(out.type, out.blob) || !sig.string(value) || !sig.end()) {
++    return false;
++  }
++  if(out.type == ED25519) {
++    out.raw = value;
++    return 64 == value.size();
++  }
++  SshReader rs(value);
++  out.raw.clear();
++  return scalar(rs, out.raw) && scalar(rs, out.raw) && rs.end();
++}
++
++std::string keyauth_message(const std::string &device, const std::string &nonce,
++                            const std::string &method, const std::string &path,
++                            const std::string &hash)
++{
++  return "kinetos-key-v1\n" + device + "\n" + nonce + "\n" + method + "\n" + path + "\n" + hash + "\n";
++}
++
++std::string keyauth_signed_data(const std::string &sha512)
++{
++  return "SSHSIG" + sshString(NAMESPACE) + sshString("") + sshString("sha512") + sshString(sha512);
++}
++
++void KeyAuthNonces::add(const std::string &nonce, uint32_t now)
++{
++  _slot[_next].nonce = nonce;
++  _slot[_next].time = now;
++  _next = (_next + 1) % KEYAUTH_NONCES;
++}
++
++bool KeyAuthNonces::take(const std::string &nonce, uint32_t now)
++{
++  if(nonce.empty()) {
++    return false;
++  }
++  for(auto &slot : _slot) {
++    if(slot.nonce == nonce) {
++      slot.nonce.clear();
++      return now - slot.time <= KEYAUTH_NONCE_TTL;
++    }
++  }
++  return false;
++}
+diff --git a/src/kinetos/kinetos_keyauth_core.h b/src/kinetos/kinetos_keyauth_core.h
+new file mode 100644
+index 00000000..fa930778
+--- /dev/null
++++ b/src/kinetos/kinetos_keyauth_core.h
+@@ -0,0 +1,71 @@
++// Requests signed with an SSH key instead of the web password: the parts without hardware.
++//
++// The wallbox stores public keys as in authorized_keys (ssh-ed25519, ecdsa-sha2-nistp256).
++// A client fetches a one-time challenge and signs the request with "ssh-keygen -Y sign":
++//
++//   GET /kinetos/challenge            -> {"id":"<device>","nonce":"<32 hex>"}
++//   X-Kinetos-Auth: <nonce>:<SHA-256 of the body, hex>:<signature, base64 as in the file>
++//
++// The signature (namespace "kinetos") covers keyauth_message(). A key has the same rights as
++// the web password.
++#ifndef KINETOS_KEYAUTH_CORE_H
++#define KINETOS_KEYAUTH_CORE_H
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#define KEYAUTH_MAX_KEYS  8
++#define KEYAUTH_NONCES    4
++#define KEYAUTH_NONCE_TTL 30 // seconds
++
++struct KeyAuthKey {
++  std::string type;    // ssh-ed25519 or ecdsa-sha2-nistp256
++  std::string key;     // base64, as in the .pub file
++  std::string comment; // printable ASCII, may be empty
++};
++
++struct KeyAuthHeader {
++  std::string nonce, hash, signature;
++};
++
++// Content of an SSH signature file (PROTOCOL.sshsig of OpenSSH)
++struct KeyAuthSignature {
++  std::string type;
++  std::string blob; // public key, decoded
++  std::string raw;  // 64 bytes: Ed25519 signature, or r and s
++};
++
++bool keyauth_base64_decode(const std::string &text, std::string &out);
++
++// One line of a .pub or authorized_keys file without options
++bool keyauth_parse_key(const std::string &line, KeyAuthKey &out);
++std::vector<KeyAuthKey> keyauth_parse_keys(const std::string &text);
++std::string keyauth_serialise_keys(const std::vector<KeyAuthKey> &keys);
++
++bool keyauth_parse_header(const std::string &header, KeyAuthHeader &out);
++bool keyauth_parse_signature(const std::string &base64, KeyAuthSignature &out);
++// path: with the query string, if there is one ("/rapi?rapi=$GS")
++std::string keyauth_message(const std::string &device, const std::string &nonce,
++                            const std::string &method, const std::string &path,
++                            const std::string &hash);
++// What SSH really signs for a message with this SHA-512 (64 bytes)
++std::string keyauth_signed_data(const std::string &sha512);
++
++// Every nonce works once and for KEYAUTH_NONCE_TTL seconds. now: monotonic seconds
++class KeyAuthNonces {
++  public:
++    void add(const std::string &nonce, uint32_t now);
++    bool take(const std::string &nonce, uint32_t now);
++  private:
++    struct { std::string nonce; uint32_t time = 0; } _slot[KEYAUTH_NONCES];
++    size_t _next = 0;
++};
++
++// kinetos_keyauth_verify.cpp, needs mbedTLS and libsodium
++// True if one of the keys made this signature for the message
++bool keyauth_verify(const std::vector<KeyAuthKey> &keys, const std::string &message, const std::string &signature);
++std::string keyauth_fingerprint(const std::string &key); // as in ssh-keygen -l: SHA256:...
++
++#endif // KINETOS_KEYAUTH_CORE_H
+diff --git a/src/kinetos/kinetos_keyauth_verify.cpp b/src/kinetos/kinetos_keyauth_verify.cpp
+new file mode 100644
+index 00000000..862e164d
+--- /dev/null
++++ b/src/kinetos/kinetos_keyauth_verify.cpp
+@@ -0,0 +1,75 @@
++#include "kinetos_keyauth_core.h"
++
++#include <mbedtls/base64.h>
++#include <mbedtls/ecdsa.h>
++#include <mbedtls/md.h>
++#include <sodium/crypto_sign_ed25519.h>
++
++static bool digest(mbedtls_md_type_t type, const std::string &data, uint8_t *out)
++{
++  return 0 == mbedtls_md(mbedtls_md_info_from_type(type), (const uint8_t *)data.data(), data.size(), out);
++}
++
++static bool verifyP256(const uint8_t *point, const std::string &data, const uint8_t *rs)
++{
++  uint8_t hash[32];
++  mbedtls_ecp_group group;
++  mbedtls_ecp_point q;
++  mbedtls_mpi r, s;
++  mbedtls_ecp_group_init(&group);
++  mbedtls_ecp_point_init(&q);
++  mbedtls_mpi_init(&r);
++  mbedtls_mpi_init(&s);
++  bool ok = digest(MBEDTLS_MD_SHA256, data, hash) &&
++            0 == mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1) &&
++            0 == mbedtls_ecp_point_read_binary(&group, &q, point, 65) &&
++            0 == mbedtls_ecp_check_pubkey(&group, &q) &&
++            0 == mbedtls_mpi_read_binary(&r, rs, 32) &&
++            0 == mbedtls_mpi_read_binary(&s, rs + 32, 32) &&
++            0 == mbedtls_ecdsa_verify(&group, hash, sizeof(hash), &q, &r, &s);
++  mbedtls_mpi_free(&s);
++  mbedtls_mpi_free(&r);
++  mbedtls_ecp_point_free(&q);
++  mbedtls_ecp_group_free(&group);
++  return ok;
++}
++
++bool keyauth_verify(const std::vector<KeyAuthKey> &keys, const std::string &message, const std::string &signature)
++{
++  KeyAuthSignature sig;
++  if(!keyauth_parse_signature(signature, sig)) {
++    return false;
++  }
++  bool known = false;
++  std::string blob;
++  for(const KeyAuthKey &k : keys) {
++    known = known || (keyauth_base64_decode(k.key, blob) && blob == sig.blob);
++  }
++  uint8_t hash[64];
++  if(!known || !digest(MBEDTLS_MD_SHA512, message, hash)) {
++    return false;
++  }
++  std::string data = keyauth_signed_data(std::string((const char *)hash, sizeof(hash)));
++  const uint8_t *raw = (const uint8_t *)sig.raw.data();
++  const uint8_t *end = (const uint8_t *)sig.blob.data() + sig.blob.size(); // the key is the last field
++  if(sig.type == "ssh-ed25519") {
++    return 0 == crypto_sign_ed25519_verify_detached(raw, (const uint8_t *)data.data(), data.size(), end - 32);
++  }
++  return verifyP256(end - 65, data, raw);
++}
++
++std::string keyauth_fingerprint(const std::string &key)
++{
++  std::string blob;
++  uint8_t hash[32];
++  unsigned char text[48];
++  size_t length = 0;
++  if(!keyauth_base64_decode(key, blob) || !digest(MBEDTLS_MD_SHA256, blob, hash) ||
++     0 != mbedtls_base64_encode(text, sizeof(text), &length, hash, sizeof(hash))) {
++    return "";
++  }
++  while(length > 0 && text[length - 1] == '=') {
++    length--;
++  }
++  return "SHA256:" + std::string((const char *)text, length);
++}
+diff --git a/src/web_server.cpp b/src/web_server.cpp
+index f7901694..59a437ab 100644
+--- a/src/web_server.cpp
++++ b/src/web_server.cpp
+@@ -59,6 +59,7 @@ typedef const __FlashStringHelper *fstr_t;
+ #include "kinetos/kinetos_features.h"
+ #include "kinetos/kinetos_wled.h"
+ #include "kinetos/kinetos_rapiwatch.h"
++#include "kinetos/kinetos_keyauth.h"
+ #endif
+ #include "web_auth.h"
+ #include "web_auth_secret.h"
+@@ -280,7 +281,8 @@ static bool hasValidSessionCookie(MongooseHttpServerRequest *request)
+ //  - AP-only provisioning mode (captive portal, before credentials are set), or
+ //  - no password configured (auth disabled), or
+ //  - a valid Basic Authorization header (machine clients: HA, MQTT, app), or
+-//  - a valid session cookie (browser UI).
++//  - a valid session cookie (browser UI), or
++//  - a signature made with a stored SSH key (Kinetos, scripts and assistants).
+ // Parsing reuses the library's tested Basic-auth parser; only the comparison is
+ // swapped for a constant-time one. `badCredential` (optional) is set when a
+ // Basic header carried the wrong password, so requestPreProcess can escalate
+@@ -323,6 +325,13 @@ bool isAuthenticated(MongooseHttpServerRequest *request, bool *usedCookie, bool
+     }
+   }
+ 
++#ifdef KINETOS_EXTRAS
++  // Signed with a stored SSH key (see kinetos_keyauth_core.h): same rights as the password
++  if(kinetos_keyauth_check(request)) {
++    return true;
++  }
++#endif
++
+   // Session cookie (browser UI) — computed exactly once here
+   bool cookie = hasValidSessionCookie(request);
+   if(usedCookie) *usedCookie = cookie;
+diff --git a/src/web_server_update.cpp b/src/web_server_update.cpp
+index c2f9ee79..8914d8f2 100644
+--- a/src/web_server_update.cpp
++++ b/src/web_server_update.cpp
+@@ -9,6 +9,9 @@
+ #include "web_server.h"
+ #include "lcd.h"
+ #include "http_update.h"
++#ifdef KINETOS_EXTRAS
++#include "kinetos/kinetos_keyauth.h"
++#endif
+ 
+ 
+ static MongooseHttpServerResponseStream *upgradeResponse = NULL;
+@@ -23,6 +26,9 @@ void handleUpdateFileUpload(MongooseHttpServerRequest *request)
+     return;
+   }
+ 
++#ifdef KINETOS_EXTRAS
++  kinetos_keyauth_upload_reset();
++#endif
+   if(false == requestPreProcess(request, upgradeResponse, CONTENT_TYPE_TEXT)) {
+     return;
+   }
+@@ -113,6 +119,9 @@ size_t handleUpdateUpload(MongooseHttpServerRequest *request, int ev, MongooseSt
+   {
+ //    dumpRequest(request);
+ 
++#ifdef KINETOS_EXTRAS
++    kinetos_keyauth_upload_begin();
++#endif
+     if(!http_update_start(filename, request->contentLength())) {
+       handleUpdateError(request);
+     }
+@@ -131,6 +140,9 @@ size_t handleUpdateUpload(MongooseHttpServerRequest *request, int ev, MongooseSt
+   // overhead, so remaining() never reaches 0 and the bug stays hidden.
+   if(len > 0 && !Update.hasError())
+   {
++#ifdef KINETOS_EXTRAS
++    kinetos_keyauth_upload_data(data, len);
++#endif
+     if(!http_update_write(data, len)) {
+       handleUpdateError(request);
+     }
+@@ -138,6 +150,14 @@ size_t handleUpdateUpload(MongooseHttpServerRequest *request, int ev, MongooseSt
+ 
+   if(MG_EV_HTTP_PART_END == ev)
+   {
++#ifdef KINETOS_EXTRAS
++    // Signed upload: not the image the signature is for, keep the running firmware
++    if(!kinetos_keyauth_upload_ok()) {
++      Update.abort();
++      handleUpdateError(request);
++      return len;
++    }
++#endif
+     if(http_update_end()) {
+       completedUpdateRequest = request;
+       upgradeResponse->setCode(200);
+diff --git a/test/test_kinetos_keyauth/test_keyauth.cpp b/test/test_kinetos_keyauth/test_keyauth.cpp
+new file mode 100644
+index 00000000..8dc50860
+--- /dev/null
++++ b/test/test_kinetos_keyauth/test_keyauth.cpp
+@@ -0,0 +1,129 @@
++#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
++#include "doctest.h"
++#include "kinetos/kinetos_keyauth_core.h"
++
++// Made with ssh-keygen for this test only, the private keys do not exist any more
++static const std::string ED =
++  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMfwboL1QYtJXtnEAj0v6sEt8KKDfBDy3AWADOMRWiy4 test";
++static const std::string EC =
++  "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLFlnGOiOy/KHZcpSKWIOVnYSJaA"
++  "e3cswscEz5/Y1rgeYFJtMX5kvu14saVP/zYu+g4R/OWQBevZISWbwKUphhI= test";
++static const std::string ED_SIG =
++  "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgx/BugvVBi0le2cQCPS/qwS3wooN8EPLcBYAM4xFaLLgAAAAHa2luZXRv"
++  "cwAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEBWPHGrNriZqMaK6+635hGk/oVtLFKjKC+0G61kmdlxwi9ClTNJ"
++  "s9Qz0T6eD4JyLsu19lHQS3U4HWCgLyhWHU0B";
++static const std::string EC_SIG =
++  "U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEsWWcY6I7L8odlylIpYg5WdhIloB7"
++  "dyzCxwTPn9jWuB5gUm0xfmS+7XixpU//Ni76DhH85ZAF69khJZvApSmGEgAAAAdraW5ldG9zAAAAAAAAAAZzaGE1MTIAAABkAAAA"
++  "E2VjZHNhLXNoYTItbmlzdHAyNTYAAABJAAAAIDwjbS5TWDORwsrlBKc5A+2ZfAa5r3aqaqTTmm+8BniPAAAAIQDs5LvlQnIb8bWZ"
++  "rRWez5UA0Rj4dFHrhvSsoZuxLwrsiA==";
++static const std::string NONCE(32, 'a'), HASH(64, '0');
++
++TEST_CASE("base64") {
++  std::string out;
++  CHECK((keyauth_base64_decode("TWFu", out) && out == "Man"));
++  CHECK((keyauth_base64_decode("TWE=", out) && out == "Ma"));
++  CHECK((keyauth_base64_decode("TQ==", out) && out == "M"));
++  CHECK((keyauth_base64_decode("//79", out) && out == "\xff\xfe\xfd"));
++  for(const char *bad : { "", "TWF", "TWF=", "TR==", "T===", "TW=u", "TW u", "TWF!" }) { // TR==, TWF=: unused bits set
++    CAPTURE(bad);
++    CHECK_FALSE(keyauth_base64_decode(bad, out));
++  }
++}
++
++TEST_CASE("lines of a .pub file") {
++  KeyAuthKey k;
++  REQUIRE(keyauth_parse_key(ED + "\n", k));
++  CHECK(k.type == "ssh-ed25519");
++  CHECK(k.comment == "test");
++  CHECK(k.type + " " + k.key + " test" == ED);
++  CHECK(keyauth_parse_key("  " + ED + " of me\r\n", k));
++  CHECK(k.comment == "test of me");
++  REQUIRE(keyauth_parse_key(EC, k));
++  CHECK(k.type == "ecdsa-sha2-nistp256");
++  std::string bare = ED.substr(0, ED.rfind(' '));
++  CHECK(keyauth_parse_key(bare, k));
++  CHECK(k.comment == "");
++  CHECK(keyauth_parse_key(bare + " t\x01\xc3\xa4" + std::string(99, 'x'), k));
++  CHECK(k.comment.substr(0, 4) == "t???");
++  CHECK(k.comment.size() == 40);
++  CHECK_FALSE(keyauth_parse_key("", k));
++  CHECK_FALSE(keyauth_parse_key("ssh-ed25519", k));
++  CHECK_FALSE(keyauth_parse_key(ED + "\n" + EC, k));
++  CHECK_FALSE(keyauth_parse_key("ssh-ed25519\n" + ED.substr(12), k));
++  CHECK_FALSE(keyauth_parse_key("command=\"x\" " + ED, k));
++  CHECK_FALSE(keyauth_parse_key("ssh-rsa " + ED.substr(12), k));
++  CHECK_FALSE(keyauth_parse_key("ecdsa-sha2-nistp256 " + ED.substr(12), k));
++  CHECK_FALSE(keyauth_parse_key("ssh-ed25519 AAAA" + ED.substr(12), k));
++  CHECK_FALSE(keyauth_parse_key("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n-----END OPENSSH PRIVATE KEY-----", k));
++}
++
++TEST_CASE("key file") {
++  auto keys = keyauth_parse_keys("# comment\n" + ED + "\nssh-rsa AAAA\n\n" + EC);
++  REQUIRE(keys.size() == 2);
++  CHECK(keyauth_serialise_keys(keys) == ED + "\n" + EC + "\n");
++  CHECK(keyauth_parse_keys("").empty());
++  std::string many;
++  for(int i = 0; i < 20; i++) many += ED + "\n";
++  CHECK(keyauth_parse_keys(many).size() == KEYAUTH_MAX_KEYS);
++}
++
++TEST_CASE("header") {
++  KeyAuthHeader h;
++  CHECK(keyauth_parse_header(NONCE + ":" + HASH + ":" + ED_SIG, h));
++  CHECK(h.nonce == NONCE);
++  CHECK(h.hash == HASH);
++  CHECK(h.signature == ED_SIG);
++  CHECK(keyauth_parse_header(NONCE + ":" + HASH + ":" + EC_SIG, h));
++  CHECK_FALSE(keyauth_parse_header("", h));
++  CHECK_FALSE(keyauth_parse_header(NONCE + ":" + HASH, h));
++  CHECK_FALSE(keyauth_parse_header(NONCE + ":" + HASH + ":", h));
++  CHECK_FALSE(keyauth_parse_header(NONCE + ":" + HASH + ":ME:C", h));
++  CHECK_FALSE(keyauth_parse_header(NONCE.substr(1) + ":" + HASH + "0:MEUC", h));
++  CHECK_FALSE(keyauth_parse_header(NONCE + ":" + std::string(64, 'G') + ":MEUC", h));
++  CHECK_FALSE(keyauth_parse_header(NONCE + ":" + HASH + ":" + std::string(800, 'A'), h));
++}
++
++TEST_CASE("signature files") {
++  KeyAuthSignature sig;
++  KeyAuthKey k;
++  std::string blob;
++  for(const auto &c : { std::make_pair(ED, ED_SIG), std::make_pair(EC, EC_SIG) }) {
++    REQUIRE(keyauth_parse_key(c.first, k));
++    REQUIRE(keyauth_base64_decode(k.key, blob));
++    REQUIRE(keyauth_parse_signature(c.second, sig));
++    CHECK(sig.type == k.type);
++    CHECK(sig.blob == blob);
++    CHECK(sig.raw.size() == 64);
++    for(size_t cut = 0; cut < c.second.size(); cut += 4) {
++      CHECK_FALSE(keyauth_parse_signature(c.second.substr(0, cut), sig)); // cut off anywhere
++    }
++    CHECK_FALSE(keyauth_parse_signature(c.second + "AAAA", sig));
++  }
++}
++
++TEST_CASE("signed data as in PROTOCOL.sshsig") {
++  std::string d = keyauth_signed_data(std::string(64, 'h'));
++  CHECK(d == std::string("SSHSIG\0\0\0\7kinetos\0\0\0\0\0\0\0\6sha512\0\0\0\x40", 35) + std::string(64, 'h'));
++}
++
++TEST_CASE("the message covers every part") {
++  std::string m = keyauth_message("dev", "n", "GET", "/status", "h");
++  CHECK(m == "kinetos-key-v1\ndev\nn\nGET\n/status\nh\n");
++  CHECK(keyauth_message("dev", "n", "GET", "/rapi?rapi=$GS", "h") != keyauth_message("dev", "n", "GET", "/rapi?rapi=$FR", "h"));
++}
++
++TEST_CASE("nonces work once, and not for long") {
++  KeyAuthNonces n;
++  n.add("one", 100);
++  CHECK_FALSE(n.take("two", 100));
++  CHECK_FALSE(n.take("", 100)); // empty slots
++  CHECK(n.take("one", 100 + KEYAUTH_NONCE_TTL));
++  CHECK_FALSE(n.take("one", 100));
++  n.add("late", 100);
++  CHECK_FALSE(n.take("late", 101 + KEYAUTH_NONCE_TTL));
++  CHECK_FALSE(n.take("late", 101)); // used up by the late attempt
++  for(int i = 0; i < KEYAUTH_NONCES + 1; i++) n.add("x" + std::to_string(i), 200);
++  CHECK_FALSE(n.take("x0", 200)); // pushed out
++  CHECK(n.take("x1", 200));
++}
